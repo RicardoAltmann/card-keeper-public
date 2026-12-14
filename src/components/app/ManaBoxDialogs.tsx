@@ -15,7 +15,8 @@ import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
-import { fetchById } from "@/lib/scryfall";
+import { fetchById, fetchBySetNumber, fetchPrintingsBatch, ScryfallNotFound } from "@/lib/scryfall";
+import { isMoxfieldCSV, parseMoxfieldCSV, resolveMoxfieldCSV } from "@/lib/moxfield";
 import { useAuth } from "@/lib/auth";
 import { useAppState } from "@/components/app/AppState";
 import { useCollections, useAllCards, useInvalidateCards, type Card } from "@/lib/queries";
@@ -55,20 +56,48 @@ export function ImportManaBoxDialog({
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [preview, setPreview] = useState<ManaBoxRow[] | null>(null);
+  const [moxfield, setMoxfield] = useState(false);
+  const [resolving, setResolving] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const effectiveDest = destId ?? selectedCollectionId ?? collections[0]?.id ?? null;
 
   const handleFile = async (file: File) => {
-    const text = await file.text();
-    const { rows, missingHeaders } = parseManaBoxCSV(text);
-    if (rows.length === 0) {
-      toast.error("No valid rows found. Need a 'Scryfall ID' column.");
-      return;
+    if (busy || resolving) return;
+    setResolving(true);
+    setPreview(null);
+    setWarnings([]);
+    try {
+      if (file.size > 5 * 1024 * 1024) throw new Error("CSV files must be 5 MB or smaller.");
+      const text = await file.text();
+      const mox = isMoxfieldCSV(text);
+      setMoxfield(mox);
+      if (mox) {
+        const result = await resolveMoxfieldCSV(parseMoxfieldCSV(text), {
+          batch: fetchPrintingsBatch,
+          localized: async (set, number, language) => {
+            try {
+              return await fetchBySetNumber(set, number, language);
+            } catch (error) {
+              if (error instanceof ScryfallNotFound) return null;
+              throw error;
+            }
+          },
+        });
+        setPreview(result.rows);
+        setWarnings(result.warnings);
+      } else {
+        const { rows, missingHeaders } = parseManaBoxCSV(text);
+        if (rows.length === 0) throw new Error("No valid rows found. Choose a ManaBox or Moxfield collection CSV.");
+        setWarnings(missingHeaders.length ? [`Missing columns: ${missingHeaders.join(", ")}`] : []);
+        setPreview(rows);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not read the CSV");
+    } finally {
+      setResolving(false);
     }
-    setWarnings(missingHeaders.length ? [`Missing columns: ${missingHeaders.join(", ")}`] : []);
-    setPreview(rows);
   };
 
   const runImport = async () => {
@@ -78,14 +107,16 @@ export function ImportManaBoxDialog({
       const rows = merge ? groupManaBoxRows(preview) : preview;
 
       // Prefetch + cache Scryfall data (throttled inside fetchById)
-      setProgress({ done: 0, total: rows.length });
-      for (let i = 0; i < rows.length; i++) {
-        try {
-          await fetchById(rows[i].scryfall_id);
-        } catch {
-          /* keep going */
+      if (!moxfield) {
+        setProgress({ done: 0, total: rows.length });
+        for (let i = 0; i < rows.length; i++) {
+          try {
+            await fetchById(rows[i].scryfall_id);
+          } catch {
+            /* keep going */
+          }
+          setProgress({ done: i + 1, total: rows.length });
         }
-        setProgress({ done: i + 1, total: rows.length });
       }
 
       // Build rows. If merging, also merge with existing identical rows in DB.
@@ -109,10 +140,15 @@ export function ImportManaBoxDialog({
 
       if (merge) {
         // Pull existing matches once, then upsert in JS
-        const { data: existing } = await supabase
-          .from("cards")
-          .select("id, quantity, scryfall_id, foil, condition, language")
-          .eq("collection_id", effectiveDest);
+        const existing: { id: string; quantity: number; scryfall_id: string; foil: string; condition: string; language: string }[] = [];
+        for (let offset = 0; ; offset += 500) {
+          const { data, error } = await supabase.from("cards")
+            .select("id, quantity, scryfall_id, foil, condition, language")
+            .eq("collection_id", effectiveDest).order("id").range(offset, offset + 499);
+          if (error) throw error;
+          existing.push(...(data ?? []));
+          if (!data || data.length < 500) break;
+        }
         const key = (r: {
           scryfall_id: string;
           foil: string;
@@ -130,10 +166,11 @@ export function ImportManaBoxDialog({
         }
 
         for (const u of toUpdate) {
-          await supabase.from("cards").update({ quantity: u.quantity, name: u.name, set_name: u.set_name, rarity: u.rarity }).eq("id", u.id);
+          const { error } = await supabase.from("cards").update({ quantity: u.quantity, name: u.name, set_name: u.set_name, rarity: u.rarity }).eq("id", u.id);
+          if (error) throw error;
         }
-        if (toInsert.length) {
-          const { error } = await supabase.from("cards").insert(toInsert);
+        for (let i = 0; i < toInsert.length; i += 500) {
+          const { error } = await supabase.from("cards").insert(toInsert.slice(i, i + 500));
           if (error) throw error;
         }
         toast.success(
@@ -164,6 +201,7 @@ export function ImportManaBoxDialog({
     <Dialog
       open={open}
       onOpenChange={(o) => {
+        if (!o && (resolving || busy)) return;
         setOpen(o);
         if (!o) {
           setPreview(null);
@@ -184,17 +222,16 @@ export function ImportManaBoxDialog({
       )}
       <DialogContent className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>Import ManaBox CSV</DialogTitle>
+          <DialogTitle>Import a collection CSV</DialogTitle>
           <DialogDescription>
-            Drop in your ManaBox export. Each row is matched to Scryfall by ID and added to the
-            selected collection.
+            Choose a ManaBox or Moxfield collection export. Review the cards and skipped rows before adding them.
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-3 text-sm">
           <div className="space-y-1">
             <Label className="text-xs">Destination collection</Label>
-            <Select value={effectiveDest ?? undefined} onValueChange={setDestId}>
+            <Select value={effectiveDest ?? undefined} onValueChange={setDestId} disabled={busy || resolving}>
               <SelectTrigger className="h-8 text-xs">
                 <SelectValue placeholder="Select…" />
               </SelectTrigger>
@@ -217,7 +254,7 @@ export function ImportManaBoxDialog({
                 Sum quantities when scryfall id, finish, condition, and language match.
               </p>
             </div>
-            <Switch id="merge" checked={merge} onCheckedChange={setMerge} />
+            <Switch id="merge" checked={merge} onCheckedChange={setMerge} disabled={busy || resolving} />
           </div>
 
           <input
@@ -231,18 +268,27 @@ export function ImportManaBoxDialog({
               if (fileRef.current) fileRef.current.value = "";
             }}
           />
-          {!preview ? (
+          {resolving ? (
+            <p role="status">Checking exact printings with Scryfall…</p>
+          ) : !preview ? (
             <Button variant="outline" className="w-full" onClick={() => fileRef.current?.click()}>
               <Upload className="mr-2 h-3.5 w-3.5" /> Choose CSV file
             </Button>
           ) : (
             <div className="rounded-md border p-3 text-xs">
-              <div className="font-medium">{preview.length} rows parsed</div>
-              {warnings.map((w) => (
-                <div key={w} className="mt-1 text-amber-500">
-                  ⚠ {w}
-                </div>
-              ))}
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-medium">{preview.length} ready · {moxfield ? "Moxfield" : "ManaBox"}</div>
+                <Button variant="ghost" size="sm" disabled={busy} onClick={() => fileRef.current?.click()}>Choose another CSV</Button>
+              </div>
+              <ul className="max-h-36 space-y-1 overflow-auto">
+                {preview.slice(0, 50).map((card, i) => (
+                  <li key={i}>{card.quantity} × {card.name} ({card.set_code.toUpperCase()} #{card.collector_number}) · {card.language.toUpperCase()} · {card.foil} · {card.condition.replaceAll("_", " ")}</li>
+                ))}
+              </ul>
+              {preview.length > 50 && <p className="text-muted-foreground">Showing the first 50 matched rows.</p>}
+              {warnings.length > 0 && <ul className="mt-2 max-h-36 space-y-1 overflow-auto text-muted-foreground">
+                {warnings.map((w, i) => <li key={i}>{w}</li>)}
+              </ul>}
               {progress && (
                 <div className="mt-2 text-muted-foreground">
                   Fetching Scryfall data… {progress.done}/{progress.total}
@@ -253,13 +299,13 @@ export function ImportManaBoxDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="ghost" onClick={() => setOpen(false)} disabled={busy}>
+          <Button variant="ghost" onClick={() => setOpen(false)} disabled={busy || resolving}>
             Cancel
           </Button>
-          <Button onClick={runImport} disabled={!preview || !effectiveDest || busy}>
+          <Button onClick={runImport} disabled={!preview?.length || !effectiveDest || busy || resolving}>
             {busy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
-            Import{" "}
-            {preview ? `${merge ? groupManaBoxRows(preview).length : preview.length} rows` : ""}
+            {moxfield && warnings.length > 0 ? "Import only matched rows" : "Import"}
+            {preview?.length ? ` · ${merge ? groupManaBoxRows(preview).length : preview.length} rows` : ""}
           </Button>
         </DialogFooter>
       </DialogContent>

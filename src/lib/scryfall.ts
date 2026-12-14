@@ -4,6 +4,8 @@ import { upsertScryfallCache } from "@/lib/scryfall-cache.functions";
 export interface ScryfallCard {
   id: string;
   oracle_id?: string;
+  lang?: string;
+  digital?: boolean;
   name: string;
   mana_cost?: string;
   cmc?: number;
@@ -85,9 +87,9 @@ export async function fetchAllSets(): Promise<ScryfallSet[]> {
 let lastCall = 0;
 async function throttle() {
   const now = Date.now();
-  const wait = Math.max(0, 110 - (now - lastCall));
-  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-  lastCall = Date.now();
+  const slot = Math.max(now, lastCall + 110);
+  lastCall = slot;
+  if (slot > now) await new Promise((r) => setTimeout(r, slot - now));
 }
 
 function imageOf(card: ScryfallCard): string | null {
@@ -166,6 +168,28 @@ export async function fetchById(scryfall_id: string): Promise<ScryfallCard> {
   const card = (await r.json()) as ScryfallCard;
   await cacheStore(card);
   return card;
+}
+
+export type PrintingIdentifier = { id: string } | { set: string; collector_number: string };
+
+export async function fetchPrintingsBatch(identifiers: PrintingIdentifier[]): Promise<ScryfallCard[]> {
+  const cards: ScryfallCard[] = [];
+  for (let i = 0; i < identifiers.length; i += 75) {
+    await throttle();
+    const response = await fetch("https://api.scryfall.com/cards/collection", {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ identifiers: identifiers.slice(i, i + 75) }),
+    });
+    if (!response.ok) throw new Error(`Scryfall is unavailable (${response.status}). Nothing was imported.`);
+    const result = (await response.json()) as { data: ScryfallCard[] };
+    cards.push(...result.data);
+    // Cache resolved artwork when the installation enables its optional shared cache.
+    if (result.data.length) await upsertScryfallCache({ data: { rows: result.data.map((card) => ({
+      scryfall_id: card.id, data: card, image_url: imageOf(card),
+    })) } }).catch(() => {});
+  }
+  return cards;
 }
 
 export function cardImage(card: ScryfallCard | null | undefined): string | null {
