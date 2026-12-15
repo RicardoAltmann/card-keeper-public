@@ -48,3 +48,25 @@ it("previews Moxfield matches and exclusions before writing only the matched row
   })]));
   expect(invalidate).toHaveBeenCalledOnce();
 });
+
+it("checks a pasted Moxfield printing only after explicit metadata, and does not write on preview", async () => {
+  from.mockClear(); insert.mockClear(); batch.mockClear();
+  batch.mockResolvedValue([{ id: "sketched-id", name: "Sol Ring", set: "c21", set_name: "Commander 2021",
+    collector_number: "263", lang: "en", finishes: ["nonfoil"] }]);
+  render(<ImportManaBoxDialog open trigger={null} />);
+  fireEvent.click(screen.getByRole("button", { name: "Paste from Moxfield" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Text from Copy for Moxfield" }), { target: {
+    value: "1 Sol Ring (C21) 263\n2 Sol Ring",
+  } });
+  const check = screen.getByRole("button", { name: "Check printings" }) as HTMLButtonElement;
+  expect(check.disabled).toBe(true);
+  fireEvent.change(screen.getByRole("combobox", { name: "Language" }), { target: { value: "en" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "Condition" }), { target: { value: "lightly_played" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "Unmarked finish" }), { target: { value: "normal" } });
+  fireEvent.click(check);
+  await screen.findByText(/1 ready · Moxfield/);
+  expect(screen.getByText(/C21 #263.*lightly played/)).toBeTruthy();
+  expect(screen.getByText(/Line 2: exact set and collector number required/)).toBeTruthy();
+  expect(batch).toHaveBeenCalledWith([{ set: "c21", collector_number: "263" }]);
+  expect(from).not.toHaveBeenCalled();
+});

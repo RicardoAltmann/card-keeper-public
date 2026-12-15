@@ -17,6 +17,9 @@ import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchById, fetchBySetNumber, fetchPrintingsBatch, ScryfallNotFound } from "@/lib/scryfall";
 import { isMoxfieldCSV, parseMoxfieldCSV, resolveMoxfieldCSV } from "@/lib/moxfield";
+import { MOX_TEXT_CONDITIONS, MOX_TEXT_FINISHES, parseMoxfieldText } from "@/lib/moxfield-text";
+import { LANGUAGES } from "@/lib/quick-entry";
+import { Textarea } from "@/components/ui/textarea";
 import { useAuth } from "@/lib/auth";
 import { useAppState } from "@/components/app/AppState";
 import { useCollections, useAllCards, useInvalidateCards, type Card } from "@/lib/queries";
@@ -57,34 +60,61 @@ export function ImportManaBoxDialog({
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [preview, setPreview] = useState<ManaBoxRow[] | null>(null);
   const [moxfield, setMoxfield] = useState(false);
+  const [paste, setPaste] = useState<string | null>(null);
+  const [language, setLanguage] = useState("");
+  const [condition, setCondition] = useState<ManaBoxRow["condition"] | "">("");
+  const [finish, setFinish] = useState<ManaBoxRow["foil"] | "">("");
   const [resolving, setResolving] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const effectiveDest = destId ?? selectedCollectionId ?? collections[0]?.id ?? null;
 
+  const resolveEntries = (parsed: ReturnType<typeof parseMoxfieldCSV>) => {
+    return resolveMoxfieldCSV(parsed, {
+      batch: fetchPrintingsBatch,
+      localized: async (set, number, language) => {
+        try {
+          return await fetchBySetNumber(set, number, language);
+        } catch (error) {
+          if (error instanceof ScryfallNotFound) return null;
+          throw error;
+        }
+      },
+    });
+  };
+
+  const resetPreview = () => { setPreview(null); setWarnings([]); };
+
+  const checkPaste = async () => {
+    if (paste === null || !paste.trim() || !language || !condition || resolving || busy) return;
+    resetPreview();
+    setMoxfield(true);
+    setResolving(true);
+    try {
+      if (paste.length > 250_000) throw new Error("Pasted text is too long; split the list and try again.");
+      const result = await resolveEntries(parseMoxfieldText(paste, { language, condition, finish }));
+      setPreview(result.rows);
+      setWarnings(result.warnings);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not check printings.");
+    } finally {
+      setResolving(false);
+    }
+  };
+
   const handleFile = async (file: File) => {
     if (busy || resolving) return;
     setResolving(true);
-    setPreview(null);
-    setWarnings([]);
+    setPaste(null);
+    resetPreview();
     try {
       if (file.size > 5 * 1024 * 1024) throw new Error("CSV files must be 5 MB or smaller.");
       const text = await file.text();
       const mox = isMoxfieldCSV(text);
       setMoxfield(mox);
       if (mox) {
-        const result = await resolveMoxfieldCSV(parseMoxfieldCSV(text), {
-          batch: fetchPrintingsBatch,
-          localized: async (set, number, language) => {
-            try {
-              return await fetchBySetNumber(set, number, language);
-            } catch (error) {
-              if (error instanceof ScryfallNotFound) return null;
-              throw error;
-            }
-          },
-        });
+        const result = await resolveEntries(parseMoxfieldCSV(text));
         setPreview(result.rows);
         setWarnings(result.warnings);
       } else {
@@ -188,7 +218,8 @@ export function ImportManaBoxDialog({
 
       invalidate();
       setOpen(false);
-      setPreview(null);
+      resetPreview();
+      setPaste(null);
       setProgress(null);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Import failed");
@@ -204,7 +235,8 @@ export function ImportManaBoxDialog({
         if (!o && (resolving || busy)) return;
         setOpen(o);
         if (!o) {
-          setPreview(null);
+          resetPreview();
+          setPaste(null);
           setProgress(null);
         }
       }}
@@ -220,11 +252,11 @@ export function ImportManaBoxDialog({
           </Button>
         </DialogTrigger>
       )}
-      <DialogContent className="max-w-lg">
+      <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Import a collection CSV</DialogTitle>
+          <DialogTitle>Import a collection</DialogTitle>
           <DialogDescription>
-            Choose a ManaBox or Moxfield collection export. Review the cards and skipped rows before adding them.
+            Choose a ManaBox or Moxfield CSV, or paste an exact deck list from Moxfield. Review the cards before adding them.
           </DialogDescription>
         </DialogHeader>
 
@@ -268,17 +300,52 @@ export function ImportManaBoxDialog({
               if (fileRef.current) fileRef.current.value = "";
             }}
           />
-          {resolving ? (
-            <p role="status">Checking exact printings with Scryfall…</p>
-          ) : !preview ? (
-            <Button variant="outline" className="w-full" onClick={() => fileRef.current?.click()}>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" size="sm" disabled={busy || resolving} onClick={() => fileRef.current?.click()}>
               <Upload className="mr-2 h-3.5 w-3.5" /> Choose CSV file
             </Button>
-          ) : (
+            <Button type="button" variant="outline" size="sm" disabled={busy || resolving} onClick={() => {
+              if (paste === null) { resetPreview(); setPaste(""); }
+            }}>Paste from Moxfield</Button>
+          </div>
+          {paste !== null && <div className="space-y-2">
+            <Label htmlFor="moxfield-paste">Text from Copy for Moxfield</Label>
+            <p className="text-xs text-muted-foreground">In Moxfield: More → Download / Export → Copy for Moxfield.</p>
+            <Textarea id="moxfield-paste" value={paste} disabled={busy || resolving}
+              placeholder="1 Card Name (SET) 123" onChange={(e) => { resetPreview(); setPaste(e.target.value); }} />
+            <p className="text-xs text-muted-foreground">Choose values only if they apply to your list. For mixed languages or conditions, paste those groups separately.</p>
+            <div className="grid gap-2 sm:grid-cols-3">
+              <label className="space-y-1">Language
+                <select className="w-full rounded border bg-background p-1" disabled={busy || resolving}
+                  value={language} onChange={(e) => { resetPreview(); setLanguage(e.target.value); }}>
+                  <option value="">Choose…</option>
+                  {LANGUAGES.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </label>
+              <label className="space-y-1">Condition
+                <select className="w-full rounded border bg-background p-1" disabled={busy || resolving}
+                  value={condition} onChange={(e) => { resetPreview(); setCondition(e.target.value as typeof condition); }}>
+                  <option value="">Choose…</option>
+                  {Object.entries(MOX_TEXT_CONDITIONS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </label>
+              <label className="space-y-1">Unmarked finish
+                <select className="w-full rounded border bg-background p-1" disabled={busy || resolving}
+                  value={finish} onChange={(e) => { resetPreview(); setFinish(e.target.value as typeof finish); }}>
+                  <option value="">Skip unmarked</option>
+                  {Object.entries(MOX_TEXT_FINISHES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </label>
+            </div>
+            <Button type="button" variant="secondary" disabled={!paste.trim() || !language || !condition || busy || resolving}
+              onClick={checkPaste}>Check printings</Button>
+          </div>}
+          {resolving ? (
+            <p role="status">Checking exact printings with Scryfall…</p>
+          ) : preview ? (
             <div className="rounded-md border p-3 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <div className="font-medium">{preview.length} ready · {moxfield ? "Moxfield" : "ManaBox"}</div>
-                <Button variant="ghost" size="sm" disabled={busy} onClick={() => fileRef.current?.click()}>Choose another CSV</Button>
               </div>
               <ul className="max-h-36 space-y-1 overflow-auto">
                 {preview.slice(0, 50).map((card, i) => (
@@ -295,7 +362,7 @@ export function ImportManaBoxDialog({
                 </div>
               )}
             </div>
-          )}
+          ) : null}
         </div>
 
         <DialogFooter>
